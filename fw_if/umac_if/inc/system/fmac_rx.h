@@ -33,6 +33,17 @@ enum nrf_wifi_status nrf_wifi_fmac_rx_cmd_send(struct nrf_wifi_fmac_dev_ctx *fma
 					       enum nrf_wifi_fmac_rx_cmd_type cmd_type,
 					       unsigned int desc_id);
 
+/**
+ * @brief Retry RX buffer refills that failed for lack of host memory.
+ *
+ * Called after every data event, with the HAL RX lock held.
+ *
+ * @param fmac_dev_ctx Pointer to the FMAC device context.
+ * @return Number of descriptors still waiting for a refill.
+ */
+unsigned int nrf_wifi_fmac_rx_refill_pending(struct nrf_wifi_fmac_dev_ctx *fmac_dev_ctx);
+
+
 enum nrf_wifi_status nrf_wifi_fmac_rx_event_process(struct nrf_wifi_fmac_dev_ctx *fmac_dev_ctx,
 						    struct nrf_wifi_rx_buff *config);
 

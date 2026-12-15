@@ -403,6 +403,13 @@ out:
 				      event);
 	}
 
+#ifndef NRF70_RX_DONE_WQ_ENABLED
+	/* Data events (TX done in particular) release host memory: retry deferred
+	 * RX refills in the same context as the RX path.
+	 */
+	nrf_wifi_fmac_rx_refill_pending(fmac_dev_ctx);
+#endif /* NRF70_RX_DONE_WQ_ENABLED */
+
 	return status;
 }
 

@@ -13,10 +13,7 @@
 #include "system/fmac_rx.h"
 #include "common/fmac_util.h"
 #include "system/fmac_promisc.h"
-
-#ifdef NRF_WIFI_RX_BUFF_PROG_UMAC
 #include "system/fmac_api.h"
-#endif /*NRF_WIFI_RX_BUFF_PROG_UMAC */
 
 static enum nrf_wifi_status
 nrf_wifi_fmac_map_desc_to_pool(struct nrf_wifi_fmac_dev_ctx *fmac_dev_ctx,
@@ -388,6 +385,58 @@ out:
 }
 #endif /* NRF70_RX_WQ_ENABLED */
 
+unsigned int nrf_wifi_fmac_rx_refill_pending(struct nrf_wifi_fmac_dev_ctx *fmac_dev_ctx)
+{
+#ifndef NRF_WIFI_RX_BUFF_PROG_UMAC
+	struct nrf_wifi_sys_fmac_dev_ctx *sys_dev_ctx = NULL;
+	struct nrf_wifi_sys_fmac_priv *sys_fpriv = NULL;
+	unsigned int desc_id = 0;
+
+	sys_dev_ctx = wifi_dev_priv(fmac_dev_ctx);
+	sys_fpriv = wifi_fmac_priv(fmac_dev_ctx->fpriv);
+
+	if (!sys_dev_ctx->rx_buf_info || !sys_dev_ctx->rx_refill_pending_cnt) {
+		return 0;
+	}
+
+	for (desc_id = 0; desc_id < sys_fpriv->num_rx_bufs; desc_id++) {
+		if (!sys_dev_ctx->rx_buf_info[desc_id].refill_pending) {
+			continue;
+		}
+
+		if (nrf_wifi_fmac_rx_cmd_send(fmac_dev_ctx,
+					      NRF_WIFI_FMAC_RX_CMD_TYPE_INIT,
+					      desc_id) != NRF_WIFI_STATUS_SUCCESS) {
+			/* Still no memory; the next data event or timer retries. */
+			break;
+		}
+
+		sys_dev_ctx->rx_buf_info[desc_id].refill_pending = false;
+		sys_dev_ctx->rx_refill_pending_cnt--;
+	}
+
+	return sys_dev_ctx->rx_refill_pending_cnt;
+#else
+	(void)fmac_dev_ctx;
+	return 0;
+#endif /* NRF_WIFI_RX_BUFF_PROG_UMAC */
+}
+
+unsigned int nrf_wifi_fmac_rx_refill_retry(struct nrf_wifi_fmac_dev_ctx *fmac_dev_ctx)
+{
+	unsigned int pending = 0;
+
+	/* Same lock as RX event processing. A disabled HAL is being torn down. */
+	nrf_wifi_sys_hal_lock_rx(fmac_dev_ctx->hal_dev_ctx);
+	if (nrf_wifi_hal_status_unlocked(fmac_dev_ctx->hal_dev_ctx) ==
+	    NRF_WIFI_HAL_STATUS_ENABLED) {
+		pending = nrf_wifi_fmac_rx_refill_pending(fmac_dev_ctx);
+	}
+	nrf_wifi_sys_hal_unlock_rx(fmac_dev_ctx->hal_dev_ctx);
+
+	return pending;
+}
+
 enum nrf_wifi_status nrf_wifi_fmac_rx_event_process(struct nrf_wifi_fmac_dev_ctx *fmac_dev_ctx,
 							struct nrf_wifi_rx_buff *config)
 {
@@ -600,8 +649,28 @@ enum nrf_wifi_status nrf_wifi_fmac_rx_event_process(struct nrf_wifi_fmac_dev_ctx
 						   desc_id);
 
 		if (status != NRF_WIFI_STATUS_SUCCESS) {
+#ifndef NRF_WIFI_RX_BUFF_PROG_UMAC
+			/* Host memory is short: keep the descriptor and refill it later
+			 * instead of losing it. Not an event failure: an error here
+			 * would stop the rest of this event batch, TX done included.
+			 */
+			if (!sys_dev_ctx->rx_buf_info[desc_id].refill_pending) {
+				sys_dev_ctx->rx_buf_info[desc_id].refill_pending = true;
+				sys_dev_ctx->rx_refill_pending_cnt++;
+			}
+			nrf_wifi_osal_log_dbg("%s: RX refill deferred (%d)",
+					      __func__,
+					      desc_id);
+			/* Let the OS retry even if no further data event arrives. */
+			if (sys_fpriv->callbk_fns.rx_refill_deferred_callbk_fn) {
+				sys_fpriv->callbk_fns.rx_refill_deferred_callbk_fn(
+					fmac_dev_ctx->os_dev_ctx);
+			}
+			status = NRF_WIFI_STATUS_SUCCESS;
+#else
 			nrf_wifi_osal_log_err("%s: nrf_wifi_fmac_rx_cmd_send failed",
-						  __func__);
+					      __func__);
+#endif /* NRF_WIFI_RX_BUFF_PROG_UMAC */
 			continue;
 		}
 #ifdef NRF_WIFI_RX_BUFF_PROG_UMAC

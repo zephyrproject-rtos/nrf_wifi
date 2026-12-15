@@ -682,8 +682,11 @@ static size_t _tx_pending_process(struct nrf_wifi_fmac_dev_ctx *fmac_dev_ctx,
 
 		nwb = nrf_wifi_utils_q_dequeue(pend_pkt_q);
 
-		nrf_wifi_utils_list_add_tail(txq,
-					     nwb);
+		/* No list node (data memory short): drop the packet. */
+		if (nrf_wifi_utils_list_add_tail(txq, nwb) != NRF_WIFI_STATUS_SUCCESS) {
+			nrf_wifi_osal_nbuf_free(nwb);
+			break;
+		}
 	}
 
 	/* If our criterion rejects all pending frames, or
@@ -693,13 +696,19 @@ static size_t _tx_pending_process(struct nrf_wifi_fmac_dev_ctx *fmac_dev_ctx,
 		nwb = nrf_wifi_utils_q_peek(pend_pkt_q);
 
 		if (!nwb || !can_xmit(fmac_dev_ctx, nwb)) {
+			/* A drop above may have emptied the pending queue. */
+			update_pend_q_bmp(fmac_dev_ctx, ac, peer_id);
 			return 0;
 		}
 
 		nwb = nrf_wifi_utils_q_dequeue(pend_pkt_q);
 
-		nrf_wifi_utils_list_add_tail(txq,
-					     nwb);
+		if (nrf_wifi_utils_list_add_tail(txq, nwb) != NRF_WIFI_STATUS_SUCCESS) {
+			nrf_wifi_osal_nbuf_free(nwb);
+			/* The drop may have emptied the pending queue. */
+			update_pend_q_bmp(fmac_dev_ctx, ac, peer_id);
+			return 0;
+		}
 	}
 
 	len = nrf_wifi_utils_q_len(txq);
@@ -1240,11 +1249,16 @@ static enum nrf_wifi_status tx_enqueue(struct nrf_wifi_fmac_dev_ctx *fmac_dev_ct
 	}
 
 	if (is_twt_emergency_pkt(nwb)) {
-		nrf_wifi_utils_q_enqueue_head(queue,
-					      nwb);
+		status = nrf_wifi_utils_q_enqueue_head(queue,
+						       nwb);
 	} else {
-		nrf_wifi_utils_q_enqueue(queue,
-					 nwb);
+		status = nrf_wifi_utils_q_enqueue(queue,
+						  nwb);
+	}
+
+	/* No queue node (data memory short): nrf_wifi_fmac_start_xmit() frees the packet. */
+	if (status != NRF_WIFI_STATUS_SUCCESS) {
+		goto out;
 	}
 
 	status = update_pend_q_bmp(fmac_dev_ctx, ac, peer_id);
