@@ -91,6 +91,8 @@ static void nrf_wifi_sys_fmac_deinit_tx(struct nrf_wifi_fmac_dev_ctx *fmac_dev_c
 
 #endif /* NRF70_DATA_TX */
 
+static enum nrf_wifi_status nrf_wifi_sys_fmac_deinit_rx(struct nrf_wifi_fmac_dev_ctx *fmac_dev_ctx);
+
 static enum nrf_wifi_status nrf_wifi_sys_fmac_init_rx(struct nrf_wifi_fmac_dev_ctx *fmac_dev_ctx)
 {
 	struct nrf_wifi_fmac_priv *fpriv = NULL;
@@ -123,7 +125,7 @@ static enum nrf_wifi_status nrf_wifi_sys_fmac_init_rx(struct nrf_wifi_fmac_dev_c
 			nrf_wifi_osal_log_err("%s: RX init failed for desc_id = %d",
 					      __func__,
 					      desc_id);
-			goto out;
+			goto fail;
 		}
 	}
 #ifdef NRF70_RX_WQ_ENABLED
@@ -132,7 +134,7 @@ static enum nrf_wifi_status nrf_wifi_sys_fmac_init_rx(struct nrf_wifi_fmac_dev_c
 		nrf_wifi_osal_log_err("%s: No space for RX tasklet",
 				      __func__);
 		status = NRF_WIFI_STATUS_FAIL;
-		goto out;
+		goto fail;
 	}
 
 	sys_dev_ctx->rx_tasklet_event_q = nrf_wifi_utils_q_alloc();
@@ -140,7 +142,7 @@ static enum nrf_wifi_status nrf_wifi_sys_fmac_init_rx(struct nrf_wifi_fmac_dev_c
 		nrf_wifi_osal_log_err("%s: No space for RX tasklet event queue",
 				      __func__);
 		status = NRF_WIFI_STATUS_FAIL;
-		goto out;
+		goto fail;
 	}
 
 	nrf_wifi_osal_tasklet_init(sys_dev_ctx->rx_tasklet,
@@ -149,6 +151,11 @@ static enum nrf_wifi_status nrf_wifi_sys_fmac_init_rx(struct nrf_wifi_fmac_dev_c
 #endif /* NRF70_RX_WQ_ENABLED */
 out:
 	return status;
+fail:
+	/* Stop event handling before freeing buffers the RPU may already hold. */
+	nrf_wifi_hal_disable(fmac_dev_ctx->hal_dev_ctx);
+	nrf_wifi_sys_fmac_deinit_rx(fmac_dev_ctx);
+	return NRF_WIFI_STATUS_FAIL;
 }
 
 
@@ -159,17 +166,35 @@ static enum nrf_wifi_status nrf_wifi_sys_fmac_deinit_rx(struct nrf_wifi_fmac_dev
 	struct nrf_wifi_sys_fmac_dev_ctx *sys_dev_ctx = NULL;
 	struct nrf_wifi_sys_fmac_priv *sys_fpriv = NULL;
 	unsigned int desc_id = 0;
+	bool deinit_failed = false;
 
 	fpriv = fmac_dev_ctx->fpriv;
 	sys_fpriv = wifi_fmac_priv(fpriv);
 	sys_dev_ctx = wifi_dev_priv(fmac_dev_ctx);
 
 #ifdef NRF70_RX_WQ_ENABLED
-	nrf_wifi_osal_tasklet_free(sys_dev_ctx->rx_tasklet);
-	nrf_wifi_utils_q_free(sys_dev_ctx->rx_tasklet_event_q);
+	if (sys_dev_ctx->rx_tasklet) {
+		nrf_wifi_osal_tasklet_free(sys_dev_ctx->rx_tasklet);
+		sys_dev_ctx->rx_tasklet = NULL;
+	}
+	if (sys_dev_ctx->rx_tasklet_event_q) {
+		nrf_wifi_utils_q_free(sys_dev_ctx->rx_tasklet_event_q);
+		sys_dev_ctx->rx_tasklet_event_q = NULL;
+	}
 #endif /* NRF70_RX_WQ_ENABLED */
 
+	/* Already released by a failed RX init. */
+	if (!sys_dev_ctx->rx_buf_info) {
+		return NRF_WIFI_STATUS_SUCCESS;
+	}
+
 	for (desc_id = 0; desc_id < sys_fpriv->num_rx_bufs; desc_id++) {
+		/* Waiting for a deferred refill, or never initialized: owns no buffer. */
+		if (!sys_dev_ctx->rx_buf_info[desc_id].mapped) {
+			sys_dev_ctx->rx_buf_info[desc_id].refill_pending = false;
+			continue;
+		}
+
 		status = nrf_wifi_fmac_rx_cmd_send(fmac_dev_ctx,
 						   NRF_WIFI_FMAC_RX_CMD_TYPE_DEINIT,
 						   desc_id);
@@ -178,15 +203,17 @@ static enum nrf_wifi_status nrf_wifi_sys_fmac_deinit_rx(struct nrf_wifi_fmac_dev
 			nrf_wifi_osal_log_err("%s: RX deinit failed for desc_id = %d",
 					      __func__,
 					      desc_id);
-			goto out;
+			/* Keep going: the remaining buffers and the table must still be freed. */
+			deinit_failed = true;
 		}
 	}
 
 	nrf_wifi_osal_data_mem_free(sys_dev_ctx->rx_buf_info);
 
 	sys_dev_ctx->rx_buf_info = NULL;
-out:
-	return status;
+	sys_dev_ctx->rx_refill_pending_cnt = 0;
+
+	return deinit_failed ? NRF_WIFI_STATUS_FAIL : NRF_WIFI_STATUS_SUCCESS;
 }
 
 
@@ -252,6 +279,8 @@ static enum nrf_wifi_status nrf_wifi_sys_fmac_fw_init(struct nrf_wifi_fmac_dev_c
 	if (status != NRF_WIFI_STATUS_SUCCESS) {
 		nrf_wifi_osal_log_err("%s: UMAC init failed",
 				      __func__);
+		/* Stop event handling before freeing posted RX buffers. */
+		nrf_wifi_hal_disable(fmac_dev_ctx->hal_dev_ctx);
 		nrf_wifi_sys_fmac_deinit_rx(fmac_dev_ctx);
 #ifdef NRF70_DATA_TX
 		nrf_wifi_sys_fmac_deinit_tx(fmac_dev_ctx);
@@ -270,6 +299,8 @@ static enum nrf_wifi_status nrf_wifi_sys_fmac_fw_init(struct nrf_wifi_fmac_dev_c
 	if (!fmac_dev_ctx->fw_init_done) {
 		nrf_wifi_osal_log_err("%s: UMAC init timed out",
 				      __func__);
+		/* A late init response must not reach freed RX buffers. */
+		nrf_wifi_hal_disable(fmac_dev_ctx->hal_dev_ctx);
 		nrf_wifi_sys_fmac_deinit_rx(fmac_dev_ctx);
 #ifdef NRF70_DATA_TX
 		nrf_wifi_sys_fmac_deinit_tx(fmac_dev_ctx);

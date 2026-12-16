@@ -1213,6 +1213,18 @@ enum nrf_wifi_status nrf_wifi_fmac_prog_rx_buf_info(void *fmac_dev_ctx,
 #endif /*NRF_WIFI_RX_BUFF_PROG_UMAC*/
 
 /**
+ * @brief Retry deferred RX buffer refills from outside RX event processing.
+ *
+ * Takes the HAL RX lock. With every descriptor pending no RX event arrives, so
+ * the OS layer calls this from a timer after rx_refill_deferred_callbk_fn, and
+ * again while it returns a non-zero count. Data allocations must not block.
+ *
+ * @param fmac_dev_ctx Pointer to the FMAC device context.
+ * @return Number of descriptors still waiting for a refill.
+ */
+unsigned int nrf_wifi_fmac_rx_refill_retry(struct nrf_wifi_fmac_dev_ctx *fmac_dev_ctx);
+
+/**
  * @}
  */
 #endif /* __FMAC_API_H__ */

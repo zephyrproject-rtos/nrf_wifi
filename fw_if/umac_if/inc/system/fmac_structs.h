@@ -281,6 +281,12 @@ struct nrf_wifi_fmac_callbk_fns {
 	void (*reg_change_callbk_fn)(void *os_vif_ctx,
 				     struct nrf_wifi_event_regulatory_change *reg_change,
 				     unsigned int event_len);
+	/** Optional: an RX buffer refill was deferred for lack of host memory. The OS layer
+	 *  should call nrf_wifi_fmac_rx_refill_retry() later (for example from a timer) until
+	 *  it returns 0, because a device that only receives may get no further data event.
+	 *  Called in RX event context with the HAL RX lock held.
+	 */
+	void (*rx_refill_deferred_callbk_fn)(void *os_dev_ctx);
 };
 
 #if defined(NRF70_STA_MODE) || defined(__DOXYGEN__)
@@ -485,6 +491,8 @@ struct nrf_wifi_sys_fmac_dev_ctx {
 	unsigned char num_ap;
 	/** Queue for storing mapping info of RX buffers. */
 	struct nrf_wifi_fmac_buf_map_info *rx_buf_info;
+	/** Number of RX descriptors waiting for a deferred refill. */
+	unsigned int rx_refill_pending_cnt;
 #if defined(NRF70_STA_MODE) || defined(NRF70_RAW_DATA_RX)
 	/** Context information related to TX path. */
 	struct tx_config tx_config;
@@ -553,6 +561,8 @@ struct nrf_wifi_fmac_buf_map_info {
 	bool mapped;
 	/** The number of words in the buffer. */
 	unsigned long nwb;
+	/** Refill failed for lack of host memory; retried on later data events. */
+	bool refill_pending;
 };
 
 
